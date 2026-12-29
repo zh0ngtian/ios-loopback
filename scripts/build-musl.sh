@@ -15,7 +15,7 @@ cat > "$TMP_WRAP/zig-cc-musl.sh" << EOF
 #!/bin/sh
 for a in "\$@"; do
   case "\$a" in
-    --target=aarch64-unknown-linux-musl) ;;
+    --target=aarch64-unknown-linux-musl|-mfix-cortex-a53-*) ;;
     *) set -- "\$@" "\$a" ;;
   esac
   shift
