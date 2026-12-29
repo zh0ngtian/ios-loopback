@@ -1,0 +1,31 @@
+[package]
+name = "ios-loopback"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+idevice = { version = "0.1.69", default-features = false, features = [
+    "ring",
+    "tcp",
+    "rsd",
+    "tunnel_tcp_stack",
+    "remote_pairing",
+    "afc",
+    "house_arrest",
+    "installation_proxy",
+    "diagnostics_relay",
+    "misagent",
+    "syslog_relay",
+    "dvt",
+    "location_simulation",
+] }
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "io-std", "sync", "signal"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

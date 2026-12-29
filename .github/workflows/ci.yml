@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Cross-compile static aarch64-unknown-linux-musl binary
+        run: ./scripts/build-musl.sh
+
+      - name: Verify static aarch64 ELF
+        run: |
+          INFO="$(file dist/ios-loopback-aarch64-unknown-linux-musl)"
+          echo "$INFO"
+          echo "$INFO" | grep -q "ELF 64-bit LSB executable, ARM aarch64"
+          echo "$INFO" | grep -q "statically linked"
