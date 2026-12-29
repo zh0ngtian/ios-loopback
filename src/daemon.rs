@@ -1,4 +1,6 @@
-use crate::tunnel::{TunnelSession, resolve_endpoint, resolve_pairing_file};
+use crate::tunnel::{
+    TunnelSession, is_fatal_connect_error_message, resolve_endpoint, resolve_pairing_file,
+};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -91,24 +93,34 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
     }
 
     // All operational commands require an active tunnel (or auto-connect if auto_connect=true).
+    let mut auto_connect_error: Option<String> = None;
     if guard.is_none() && req["auto_connect"].as_bool().unwrap_or(true) {
-        if let (Ok(addr), Ok(pair_path)) = (
+        match (
             resolve_endpoint(
                 req["host"].as_str(),
                 req["port"].as_u64().and_then(|p| u16::try_from(p).ok()),
             ),
             resolve_pairing_file(req["pair"].as_str()),
         ) {
-            if let Ok(s) = TunnelSession::connect_once(addr, &pair_path).await {
-                *guard = Some(s);
-            }
+            (Ok(addr), Ok(pair_path)) => match TunnelSession::connect_once(addr, &pair_path).await {
+                Ok(s) => *guard = Some(s),
+                Err(e) => auto_connect_error = Some(e),
+            },
+            (Err(e), _) | (_, Err(e)) => auto_connect_error = Some(e),
         }
     }
 
     let Some(s) = guard.as_mut() else {
+        let error = match auto_connect_error {
+            Some(err) if is_fatal_connect_error_message(&err) => err,
+            Some(err) => format!(
+                "Tunnel is not connected ({err}). Run `ios-loopback connect` (on Wi-Fi) or `ios-loopback-reconnect` (on cellular)."
+            ),
+            None => "Tunnel is not connected. Run `ios-loopback connect` (on Wi-Fi) or `ios-loopback-reconnect` (on cellular).".to_string(),
+        };
         return json!({
             "ok": false,
-            "error": "Tunnel is not connected. Run `ios-loopback connect` (on Wi-Fi) or `ios-loopback connect --retry-secs 20` while toggling cellular/airplane mode for 2-3s."
+            "error": error
         });
     };
 

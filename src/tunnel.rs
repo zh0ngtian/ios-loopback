@@ -14,6 +14,7 @@ use idevice::{
     misagent::MisagentClient,
     remote_pairing::{
         RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
+        errors::RemotePairingError,
     },
     rsd::RsdHandshake,
     syslog_relay::SyslogRelayClient,
@@ -190,61 +191,129 @@ pub async fn probe_unauthenticated(addr: SocketAddr, timeout_secs: u64) -> Value
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl ConnectAttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
+fn is_fatal_pairing_error(err: &idevice::IdeviceError) -> bool {
+    matches!(
+        err,
+        idevice::IdeviceError::RemotePairing(
+            RemotePairingError::PairVerifyFailed
+                | RemotePairingError::PairingRejected(_)
+                | RemotePairingError::SrpAuthFailed
+        )
+    )
+}
+
+pub fn is_fatal_connect_error_message(msg: &str) -> bool {
+    msg.contains("Pair verify failed")
+        || msg.contains("Pairing rejected")
+        || msg.contains("SRP auth failed")
+        || msg.contains("invalid Remote Pairing file")
+        || msg.contains("read pairing file")
+        || msg.contains("No Remote Pairing file found")
+        || msg.contains("pairing file not found")
+}
+
 impl TunnelSession {
     pub async fn connect_once(addr: SocketAddr, pair_path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(pair_path).map_err(|e| format!("read pairing file: {e}"))?;
+        Self::connect_once_with_timeout(addr, pair_path, Duration::from_secs(5))
+            .await
+            .map_err(ConnectAttemptError::into_message)
+    }
+
+    async fn connect_once_with_timeout(
+        addr: SocketAddr,
+        pair_path: &Path,
+        tcp_timeout: Duration,
+    ) -> Result<Self, ConnectAttemptError> {
+        let bytes = fs::read(pair_path)
+            .map_err(|e| ConnectAttemptError::Fatal(format!("read pairing file: {e}")))?;
         let mut pairing = RpPairingFile::from_bytes(&bytes)
-            .map_err(|e| format!("invalid Remote Pairing file: {e}"))?;
+            .map_err(|e| ConnectAttemptError::Fatal(format!("invalid Remote Pairing file: {e}")))?;
 
         let dur = Duration::from_secs(6);
-        let stream = timeout(dur, TcpStream::connect(addr))
+        let stream = timeout(tcp_timeout, TcpStream::connect(addr))
             .await
-            .map_err(|_| format!("TCP connect to {addr} timed out"))?
+            .map_err(|_| ConnectAttemptError::Retryable(format!("TCP connect to {addr} timed out")))?
             .map_err(|e| {
-                format!(
+                ConnectAttemptError::Retryable(format!(
                     "TCP connect to {addr} failed: {e} (kind={:?})",
                     e.kind()
-                )
+                ))
             })?;
 
         let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), "ios-loopback");
-        timeout(Duration::from_secs(8), async {
-            rpc.attempt_pair_verify().await?;
-            rpc.validate_pairing(&mut pairing).await?;
-            Ok::<(), idevice::IdeviceError>(())
-        })
-        .await
-        .map_err(|_| "Remote Pairing verification timed out".to_string())?
-        .map_err(|e| format!("Remote Pairing verification failed: {e}"))?;
+        timeout(Duration::from_secs(8), rpc.attempt_pair_verify())
+            .await
+            .map_err(|_| {
+                ConnectAttemptError::Retryable("Remote Pairing handshake timed out".to_string())
+            })?
+            .map_err(|e| {
+                let msg = format!("Remote Pairing handshake failed: {e}");
+                if is_fatal_pairing_error(&e) {
+                    ConnectAttemptError::Fatal(msg)
+                } else {
+                    ConnectAttemptError::Retryable(msg)
+                }
+            })?;
+
+        timeout(Duration::from_secs(8), rpc.validate_pairing(&mut pairing))
+            .await
+            .map_err(|_| {
+                ConnectAttemptError::Retryable("Remote Pairing verification timed out".to_string())
+            })?
+            .map_err(|e| {
+                if is_fatal_pairing_error(&e) {
+                    ConnectAttemptError::Fatal(format!(
+                        "Remote Pairing verification failed: {e} (pairing record is invalid or was removed on this device; re-pair and update pairing.plist)"
+                    ))
+                } else {
+                    ConnectAttemptError::Retryable(format!(
+                        "Remote Pairing verification failed: {e}"
+                    ))
+                }
+            })?;
 
         let tunnel_port = timeout(dur, rpc.create_tcp_listener())
             .await
-            .map_err(|_| "create_tcp_listener timed out".to_string())?
-            .map_err(|e| format!("create_tcp_listener failed: {e}"))?;
+            .map_err(|_| ConnectAttemptError::Retryable("create_tcp_listener timed out".to_string()))?
+            .map_err(|e| ConnectAttemptError::Retryable(format!("create_tcp_listener failed: {e}")))?;
 
         let tunnel_stream = timeout(dur, TcpStream::connect(SocketAddr::new(addr.ip(), tunnel_port)))
             .await
-            .map_err(|_| "tunnel TCP connect timed out".to_string())?
-            .map_err(|e| format!("tunnel TCP connect failed: {e}"))?;
+            .map_err(|_| ConnectAttemptError::Retryable("tunnel TCP connect timed out".to_string()))?
+            .map_err(|e| ConnectAttemptError::Retryable(format!("tunnel TCP connect failed: {e}")))?;
 
         let tunnel = timeout(
             Duration::from_secs(8),
             connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key()),
         )
         .await
-        .map_err(|_| "TLS-PSK tunnel handshake timed out".to_string())?
-        .map_err(|e| format!("TLS-PSK tunnel failed: {e}"))?;
+        .map_err(|_| ConnectAttemptError::Retryable("TLS-PSK tunnel handshake timed out".to_string()))?
+        .map_err(|e| ConnectAttemptError::Retryable(format!("TLS-PSK tunnel failed: {e}")))?;
 
         let client = tunnel
             .info
             .client_address
             .parse()
-            .map_err(|e| format!("parse client_address: {e}"))?;
+            .map_err(|e| ConnectAttemptError::Retryable(format!("parse client_address: {e}")))?;
         let server = tunnel
             .info
             .server_address
             .parse()
-            .map_err(|e| format!("parse server_address: {e}"))?;
+            .map_err(|e| ConnectAttemptError::Retryable(format!("parse server_address: {e}")))?;
         let rsd_port = tunnel.info.server_rsd_port;
         let mtu = tunnel.info.mtu as usize;
 
@@ -254,12 +323,12 @@ impl TunnelSession {
 
         let rsd_stream = timeout(dur, adapter.connect(rsd_port))
             .await
-            .map_err(|_| "RSD connect timed out".to_string())?
-            .map_err(|e| format!("RSD connect failed: {e}"))?;
+            .map_err(|_| ConnectAttemptError::Retryable("RSD connect timed out".to_string()))?
+            .map_err(|e| ConnectAttemptError::Retryable(format!("RSD connect failed: {e}")))?;
         let handshake = timeout(dur, RsdHandshake::new(rsd_stream))
             .await
-            .map_err(|_| "RSD handshake timed out".to_string())?
-            .map_err(|e| format!("RSD handshake failed: {e}"))?;
+            .map_err(|_| ConnectAttemptError::Retryable("RSD handshake timed out".to_string()))?
+            .map_err(|e| ConnectAttemptError::Retryable(format!("RSD handshake failed: {e}")))?;
 
         let mut session = Self {
             adapter,
@@ -272,7 +341,10 @@ impl TunnelSession {
             product_version: None,
             _pairing: rpc,
         };
-        session.probe_lockdown().await?;
+        session
+            .probe_lockdown()
+            .await
+            .map_err(ConnectAttemptError::Retryable)?;
         Ok(session)
     }
 
@@ -281,15 +353,21 @@ impl TunnelSession {
         pair_path: &Path,
         retry_secs: u64,
     ) -> Result<Self, String> {
+        let tcp_timeout = if retry_secs > 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
         let deadline = Instant::now() + Duration::from_secs(retry_secs);
         loop {
-            match Self::connect_once(addr, pair_path).await {
+            match Self::connect_once_with_timeout(addr, pair_path, tcp_timeout).await {
                 Ok(s) => return Ok(s),
-                Err(e) => {
+                Err(ConnectAttemptError::Fatal(e)) => return Err(e),
+                Err(ConnectAttemptError::Retryable(e)) => {
                     if Instant::now() >= deadline {
                         return Err(e);
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
         }
@@ -964,5 +1042,53 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         assert_eq!(info["valid_remote_pairing"], json!(true));
         assert_eq!(info["mode_secure"], json!(true));
+    }
+
+    #[test]
+    fn classifies_fatal_pairing_errors_for_fast_fail() {
+        assert!(is_fatal_pairing_error(&idevice::IdeviceError::RemotePairing(
+            RemotePairingError::PairVerifyFailed
+        )));
+        assert!(is_fatal_pairing_error(&idevice::IdeviceError::RemotePairing(
+            RemotePairingError::SrpAuthFailed
+        )));
+        assert!(is_fatal_pairing_error(&idevice::IdeviceError::RemotePairing(
+            RemotePairingError::PairingRejected("denied".into())
+        )));
+        assert!(!is_fatal_pairing_error(&idevice::IdeviceError::Socket(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(is_fatal_connect_error_message(
+            "Remote Pairing verification failed: Pair verify failed (pairing record is invalid)"
+        ));
+        assert!(!is_fatal_connect_error_message(
+            "TCP connect to 10.7.0.1:49152 failed: Connection refused"
+        ));
+    }
+
+    #[test]
+    fn connect_with_retry_fails_fast_on_invalid_pairing_file() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = env::temp_dir().join(format!("ios-loopback-bad-{}.plist", std::process::id()));
+        fs::write(&tmp, b"not-a-valid-plist").unwrap();
+        let start = Instant::now();
+        let err = rt
+            .block_on(TunnelSession::connect_with_retry(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+                &tmp,
+                15,
+            ))
+            .err()
+            .expect("expected error");
+        let _ = fs::remove_file(&tmp);
+        assert!(err.contains("invalid Remote Pairing file"), "err={err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "should fail immediately without waiting retry_secs, took {:?}",
+            start.elapsed()
+        );
     }
 }
