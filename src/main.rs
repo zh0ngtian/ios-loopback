@@ -1,6 +1,8 @@
+mod ax;
 mod daemon;
 mod mcp;
 mod tunnel;
+mod ui;
 
 use daemon::{ensure_daemon_running, run_daemon, send_daemon_request, socket_path};
 use serde_json::{Value, json};
@@ -44,11 +46,28 @@ APP & FILE MANAGEMENT (no DDI required):
                                   Download file from app sandbox via HouseArrest
 
 DEVELOPER SERVICES (requires Developer Mode + mounted DDI):
-  screenshot <OUT.png>            Capture device screenshot via DVT
+  screenshot <OUT.png>            Capture fast PNG screenshot (screencaptureservice, fallback DVT)
   location set <LAT> <LON>        Simulate GPS coordinates system-wide
   location clear                  Restore real GPS location
   launch <BUNDLE_ID> [--kill-existing]
                                   Launch app via DVT ProcessControl
+
+UI AUTOMATION (watermark-free, no XCUITest / no passcode prompt; requires mounted DDI):
+  ui tree [--full] [--offscreen] [--all-apps] [--timeout-ms N] [--fallback-png OUT]
+                                  Read structured accessibility tree (~1.1s 1st pass, ~1.4s --full)
+  ui ask <ID> <ATTR>              Query one element attribute (~20-60ms, bypasses 1.1s debounce)
+  ui tap (<X> <Y> | --id <ID>) [--ax] [--hold-ms N] [--double]
+                                  Synthetic touch (~60-100ms warm) or --ax native Press (~30-60ms)
+  ui action <ID> <press|scroll_down|scroll_up>
+                                  Invoke native AXPTranslator action (zero displayservice overhead)
+  ui swipe <X1> <Y1> <X2> <Y2> [--duration-ms N] [--flick]
+                                  Smooth touch drag (default Place, or --flick for momentum scroll)
+  ui type <TEXT> [--submit]       Paste UTF-8 text via PasteboardService + Cmd+V
+  ui key <COMBO>                  Send HID key combo (e.g. return, backspace, cmd+a, cmd+v)
+  ui button <home|lock|vol_up|vol_down> [--hold-ms N]
+                                  Press hardware button via Indigo HID
+  ui clipboard <get | set TEXT>   Read or write device general clipboard (~50ms)
+  ui stop                         Close keep-alive displayservice media stream and AX subscription
 
 DAEMON & MCP:
   daemon                          Run persistent tunnel daemon in foreground
@@ -63,11 +82,16 @@ async fn run_cli() -> Result<(), String> {
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut pair: Option<String> = None;
+    let mut usb = false;
 
     // Extract global flags appearing before the subcommand.
     let idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
+            "--usb" => {
+                usb = true;
+                args.drain(idx..=idx);
+            }
             "--host" => {
                 if idx + 1 >= args.len() {
                     return Err("--host requires a value".into());
@@ -346,8 +370,208 @@ async fn run_cli() -> Result<(), String> {
             let kill = rest.iter().any(|a| a == "--kill-existing");
             json!({ "op": "launch", "bundle_id": bid, "kill_existing": kill })
         }
+        "ui" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("");
+            let sub_rest = if rest.len() > 1 { &rest[1..] } else { &[] };
+            match sub {
+                "tree" => {
+                    let mut full = false;
+                    let mut offscreen = false;
+                    let mut all_apps = false;
+                    let mut timeout_ms = 3500u64;
+                    let mut fallback_png: Option<String> = None;
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--full" => { full = true; i += 1; }
+                            "--offscreen" => { offscreen = true; i += 1; }
+                            "--all-apps" => { all_apps = true; i += 1; }
+                            "--timeout-ms" => {
+                                timeout_ms = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--timeout-ms requires milliseconds")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+                                i += 2;
+                            }
+                            "--fallback-png" => {
+                                fallback_png = Some(
+                                    sub_rest
+                                        .get(i + 1)
+                                        .ok_or("--fallback-png requires path")?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => return Err(format!("unknown ui tree flag: {other}")),
+                        }
+                    }
+                    json!({
+                        "op": "ui_tree",
+                        "full": full,
+                        "offscreen": offscreen,
+                        "all_apps": all_apps,
+                        "timeout_ms": timeout_ms,
+                        "fallback_png": fallback_png,
+                    })
+                }
+                "ask" => {
+                    let id = sub_rest.first().ok_or("usage: ios-loopback ui ask <ID> <ATTR>")?;
+                    let attr = sub_rest.get(1).ok_or("usage: ios-loopback ui ask <ID> <ATTR>")?;
+                    json!({ "op": "ui_ask", "id": id, "attr": attr })
+                }
+                "action" => {
+                    let id = sub_rest
+                        .first()
+                        .ok_or("usage: ios-loopback ui action <ID> <press|scroll_down|scroll_up>")?;
+                    let action = sub_rest
+                        .get(1)
+                        .ok_or("usage: ios-loopback ui action <ID> <press|scroll_down|scroll_up>")?;
+                    json!({ "op": "ui_ax_action", "id": id, "action": action })
+                }
+                "tap" => {
+                    let mut id: Option<String> = None;
+                    let mut use_ax = false;
+                    let mut double = false;
+                    let mut hold_ms = 50u64;
+                    let mut coords: Vec<f64> = Vec::new();
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--id" => {
+                                id = Some(sub_rest.get(i + 1).ok_or("--id requires value")?.clone());
+                                i += 2;
+                            }
+                            "--ax" => { use_ax = true; i += 1; }
+                            "--double" => { double = true; i += 1; }
+                            "--hold-ms" => {
+                                hold_ms = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--hold-ms requires ms")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --hold-ms: {e}"))?;
+                                i += 2;
+                            }
+                            other => {
+                                let v: f64 = other
+                                    .parse()
+                                    .map_err(|_| format!("invalid tap argument: {other}"))?;
+                                coords.push(v);
+                                i += 1;
+                            }
+                        }
+                    }
+                    json!({
+                        "op": "ui_tap",
+                        "x": coords.first().copied(),
+                        "y": coords.get(1).copied(),
+                        "id": id,
+                        "ax": use_ax,
+                        "hold_ms": hold_ms,
+                        "double": double,
+                    })
+                }
+                "swipe" => {
+                    let mut duration_ms = 350u64;
+                    let mut flick = false;
+                    let mut coords: Vec<f64> = Vec::new();
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--duration-ms" => {
+                                duration_ms = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--duration-ms requires ms")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --duration-ms: {e}"))?;
+                                i += 2;
+                            }
+                            "--flick" => { flick = true; i += 1; }
+                            other => {
+                                let v: f64 = other
+                                    .parse()
+                                    .map_err(|_| format!("invalid swipe argument: {other}"))?;
+                                coords.push(v);
+                                i += 1;
+                            }
+                        }
+                    }
+                    if coords.len() != 4 {
+                        return Err("usage: ios-loopback ui swipe <X1> <Y1> <X2> <Y2> [--duration-ms N] [--flick]".into());
+                    }
+                    json!({
+                        "op": "ui_swipe",
+                        "x1": coords[0],
+                        "y1": coords[1],
+                        "x2": coords[2],
+                        "y2": coords[3],
+                        "duration_ms": duration_ms,
+                        "flick": flick,
+                    })
+                }
+                "type" => {
+                    let submit = sub_rest.iter().any(|a| a == "--submit");
+                    let text_parts: Vec<&str> = sub_rest
+                        .iter()
+                        .filter(|a| a.as_str() != "--submit")
+                        .map(String::as_str)
+                        .collect();
+                    if text_parts.is_empty() {
+                        return Err("usage: ios-loopback ui type <TEXT> [--submit]".into());
+                    }
+                    json!({
+                        "op": "ui_type",
+                        "text": text_parts.join(" "),
+                        "submit": submit,
+                    })
+                }
+                "key" => {
+                    let combo = sub_rest
+                        .first()
+                        .ok_or("usage: ios-loopback ui key <COMBO>")?;
+                    json!({ "op": "ui_key", "key": combo })
+                }
+                "button" => {
+                    let btn = sub_rest
+                        .first()
+                        .ok_or("usage: ios-loopback ui button <home|lock|vol_up|vol_down> [--hold-ms N]")?;
+                    let mut hold_ms: Option<u64> = None;
+                    if let Some(pos) = sub_rest.iter().position(|a| a == "--hold-ms") {
+                        hold_ms = Some(
+                            sub_rest
+                                .get(pos + 1)
+                                .ok_or("--hold-ms requires ms")?
+                                .parse()
+                                .map_err(|e| format!("invalid --hold-ms: {e}"))?,
+                        );
+                    }
+                    json!({ "op": "ui_button", "button": btn, "hold_ms": hold_ms })
+                }
+                "clipboard" => {
+                    let act = sub_rest.first().map(String::as_str).unwrap_or("");
+                    match act {
+                        "get" => json!({ "op": "ui_clipboard_get" }),
+                        "set" => {
+                            let text = sub_rest
+                                .get(1..)
+                                .filter(|s| !s.is_empty())
+                                .ok_or("usage: ios-loopback ui clipboard set <TEXT>")?
+                                .join(" ");
+                            json!({ "op": "ui_clipboard_set", "text": text })
+                        }
+                        _ => return Err("usage: ios-loopback ui clipboard <get | set TEXT>".into()),
+                    }
+                }
+                "stop" => json!({ "op": "ui_stop" }),
+                _ => return Err("usage: ios-loopback ui <tree|ask|tap|action|swipe|type|key|button|clipboard|stop> ...".into()),
+            }
+        }
         other => return Err(format!("unknown command: {other} (run --help)")),
     };
+
+    if usb {
+        req["usb"] = Value::Bool(true);
+    }
 
     if let Some(h) = host {
         req["host"] = Value::String(h);

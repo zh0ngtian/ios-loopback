@@ -39,7 +39,9 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
         });
     }
     if op == "disconnect" {
-        *guard = None;
+        if let Some(mut s) = guard.take() {
+            let _ = s.ui_stop().await;
+        }
         return json!({ "ok": true, "data": { "connected": false } });
     }
     if op == "connect" {
@@ -49,10 +51,26 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
                 if let Ok(st) = s.status().await {
                     return json!({ "ok": true, "data": st });
                 }
-                *guard = None;
+                if let Some(mut old) = guard.take() {
+                    let _ = old.ui_stop().await;
+                }
             }
-        } else {
-            *guard = None;
+        } else if let Some(mut old) = guard.take() {
+            let _ = old.ui_stop().await;
+        }
+
+        #[cfg(feature = "usb")]
+        if req["usb"].as_bool().unwrap_or(false) {
+            return match TunnelSession::connect_usb().await {
+                Ok(mut s) => match s.status().await {
+                    Ok(st) => {
+                        *guard = Some(s);
+                        json!({ "ok": true, "data": st })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                },
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
         }
 
         let addr = match resolve_endpoint(
@@ -95,18 +113,33 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
     // All operational commands require an active tunnel (or auto-connect if auto_connect=true).
     let mut auto_connect_error: Option<String> = None;
     if guard.is_none() && req["auto_connect"].as_bool().unwrap_or(true) {
-        match (
-            resolve_endpoint(
-                req["host"].as_str(),
-                req["port"].as_u64().and_then(|p| u16::try_from(p).ok()),
-            ),
-            resolve_pairing_file(req["pair"].as_str()),
-        ) {
-            (Ok(addr), Ok(pair_path)) => match TunnelSession::connect_once(addr, &pair_path).await {
+        #[cfg(feature = "usb")]
+        let usb_mode = req["usb"].as_bool().unwrap_or(false);
+        #[cfg(not(feature = "usb"))]
+        let usb_mode = false;
+
+        if usb_mode {
+            #[cfg(feature = "usb")]
+            match TunnelSession::connect_usb().await {
                 Ok(s) => *guard = Some(s),
                 Err(e) => auto_connect_error = Some(e),
-            },
-            (Err(e), _) | (_, Err(e)) => auto_connect_error = Some(e),
+            }
+        } else {
+            match (
+                resolve_endpoint(
+                    req["host"].as_str(),
+                    req["port"].as_u64().and_then(|p| u16::try_from(p).ok()),
+                ),
+                resolve_pairing_file(req["pair"].as_str()),
+            ) {
+                (Ok(addr), Ok(pair_path)) => {
+                    match TunnelSession::connect_once(addr, &pair_path).await {
+                        Ok(s) => *guard = Some(s),
+                        Err(e) => auto_connect_error = Some(e),
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => auto_connect_error = Some(e),
+            }
         }
     }
 
@@ -187,6 +220,69 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
             }
             None => Err("missing bundle_id".into()),
         },
+        "ui_tree" => {
+            let full = req["full"].as_bool().unwrap_or(false);
+            let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(3500);
+            let offscreen = req["offscreen"].as_bool().unwrap_or(false);
+            let all_apps = req["all_apps"].as_bool().unwrap_or(false);
+            let fallback_png = req["fallback_png"].as_str();
+            s.ui_tree(full, timeout_ms, offscreen, all_apps, fallback_png)
+                .await
+        }
+        "ui_ask" => match (req["id"].as_str(), req["attr"].as_str()) {
+            (Some(id), Some(attr)) => {
+                let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(2000);
+                s.ui_ask(id, attr, timeout_ms).await
+            }
+            _ => Err("missing id or attr".into()),
+        },
+        "ui_ax_action" => match (req["id"].as_str(), req["action"].as_str()) {
+            (Some(id), Some(act)) => s.ui_ax_action(id, act).await,
+            _ => Err("missing id or action".into()),
+        },
+        "ui_tap" => {
+            let x = req["x"].as_f64();
+            let y = req["y"].as_f64();
+            let id = req["id"].as_str();
+            let use_ax = req["ax"].as_bool().unwrap_or(false);
+            let hold_ms = req["hold_ms"].as_u64().unwrap_or(50);
+            let double = req["double"].as_bool().unwrap_or(false);
+            s.ui_tap(x, y, id, use_ax, hold_ms, double).await
+        }
+        "ui_swipe" => match (
+            req["x1"].as_f64(),
+            req["y1"].as_f64(),
+            req["x2"].as_f64(),
+            req["y2"].as_f64(),
+        ) {
+            (Some(x1), Some(y1), Some(x2), Some(y2)) => {
+                let duration_ms = req["duration_ms"].as_u64().unwrap_or(350);
+                let flick = req["flick"].as_bool().unwrap_or(false);
+                s.ui_swipe(x1, y1, x2, y2, duration_ms, flick).await
+            }
+            _ => Err("missing x1, y1, x2, or y2".into()),
+        },
+        "ui_type" => match req["text"].as_str() {
+            Some(text) => {
+                let submit = req["submit"].as_bool().unwrap_or(false);
+                s.ui_type(text, submit).await
+            }
+            None => Err("missing text".into()),
+        },
+        "ui_key" => match req["key"].as_str() {
+            Some(k) => s.ui_key(k).await,
+            None => Err("missing key".into()),
+        },
+        "ui_button" => match req["button"].as_str() {
+            Some(b) => s.ui_button(b, req["hold_ms"].as_u64()).await,
+            None => Err("missing button".into()),
+        },
+        "ui_clipboard_get" => s.ui_clipboard_get().await,
+        "ui_clipboard_set" => match req["text"].as_str() {
+            Some(text) => s.ui_clipboard_set(text).await,
+            None => Err("missing text".into()),
+        },
+        "ui_stop" => s.ui_stop().await,
         other => Err(format!("unknown operation: {other}")),
     };
 
@@ -218,10 +314,18 @@ pub async fn run_daemon() -> Result<(), String> {
 
     let session_slot: Arc<Mutex<Option<TunnelSession>>> = Arc::new(Mutex::new(None));
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
+            _ = idle_tick.tick() => {
+                let mut g = session_slot.lock().await;
+                if let Some(s) = g.as_mut() {
+                    s.cleanup_idle_input(Duration::from_secs(120)).await;
+                }
+            }
             accept = listener.accept() => {
                 let (stream, _) = match accept {
                     Ok(pair) => pair,
@@ -245,7 +349,9 @@ pub async fn run_daemon() -> Result<(), String> {
                 let is_shutdown = req["op"].as_str() == Some("shutdown");
                 let resp = if is_shutdown {
                     let mut g = slot.lock().await;
-                    *g = None;
+                    if let Some(mut s) = g.take() {
+                        let _ = s.ui_stop().await;
+                    }
                     stop.notify_one();
                     json!({ "ok": true, "data": { "stopped": true } })
                 } else {

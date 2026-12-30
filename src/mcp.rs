@@ -77,7 +77,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "take_screenshot",
-            "description": "Capture a device screenshot PNG via DVT (requires Developer Mode and mounted DDI).",
+            "description": "Capture a fast PNG screenshot via screencaptureservice (~270ms, falls back to DVT). Requires Developer Mode and mounted DDI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -114,6 +114,132 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["bundle_id"]
             }
+        },
+        {
+            "name": "ui_tree",
+            "description": "Read the watermark-free structured accessibility tree via remoteAXService (~1.1s 1st pass; ~1.4s with full=true). Caches element IDs for fast ui_ask and ui_tap. Optional fallback_png captures a fast screenshot if the screen is animating and times out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "full": { "type": "boolean", "description": "Wait for 2nd pass with accessibilityIdentifier/hint (default false)." },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 3500; use e.g. 1600 with fallback_png on dynamic screens)." },
+                    "offscreen": { "type": "boolean", "description": "Include offscreen elements (default false)." },
+                    "all_apps": { "type": "boolean", "description": "Include background/system surfaces (default false, front app only)." },
+                    "fallback_png": { "type": "string", "description": "Optional PNG path to capture automatically if AX tree times out." }
+                }
+            }
+        },
+        {
+            "name": "ui_ask",
+            "description": "Query a single attribute (value, label, frame, traits, identifier, hint) of a known element ID from the last ui_tree in ~20-60ms, bypassing the 1.1s tree debounce.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Element ID from ui_tree (or pid:object_id)." },
+                    "attr": { "type": "string", "description": "Attribute name: value, label, frame, traits, identifier, hint." },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["id", "attr"]
+            }
+        },
+        {
+            "name": "ui_tap",
+            "description": "Watermark-free synthetic tap (~60-100ms when warm) decoupled from tree reading. Pass (x, y) logical points OR element id from ui_tree. Set ax=true with id for ~30-60ms native AX Press without opening displayservice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "id": { "type": "string", "description": "Element ID from ui_tree." },
+                    "ax": { "type": "boolean", "description": "Use native AXPTranslator Press instead of HID touch (requires id)." },
+                    "hold_ms": { "type": "integer", "description": "Touch hold duration in ms (default 50; e.g. 600 for long press)." },
+                    "double": { "type": "boolean", "description": "Double-tap (default false)." }
+                }
+            }
+        },
+        {
+            "name": "ui_ax_action",
+            "description": "Invoke a native accessibility action (press, scroll_down, scroll_up) on an element ID in ~30-60ms without opening displayservice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["press", "scroll_down", "scroll_up"] }
+                },
+                "required": ["id", "action"]
+            }
+        },
+        {
+            "name": "ui_swipe",
+            "description": "Synthetic touch drag/scroll from (x1, y1) to (x2, y2) in logical points. Defaults to controlled Place motion; set flick=true for momentum fling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x1": { "type": "number" },
+                    "y1": { "type": "number" },
+                    "x2": { "type": "number" },
+                    "y2": { "type": "number" },
+                    "duration_ms": { "type": "integer", "description": "Drag duration in ms (default 350)." },
+                    "flick": { "type": "boolean", "description": "Linear fling instead of controlled ease-out stop." }
+                },
+                "required": ["x1", "y1", "x2", "y2"]
+            }
+        },
+        {
+            "name": "ui_type",
+            "description": "Input UTF-8 text (including Chinese/emoji) into the focused field via PasteboardService + Cmd+V.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean", "description": "Press Return after pasting (default false)." }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "ui_key",
+            "description": "Press a HID keyboard key or combo (e.g. return, backspace, esc, tab, up, down, cmd+a, cmd+v).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "ui_button",
+            "description": "Press a hardware button via Indigo HID (home, lock, volume_up, volume_down).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "button": { "type": "string", "enum": ["home", "lock", "volume_up", "volume_down"] },
+                    "hold_ms": { "type": "integer" }
+                },
+                "required": ["button"]
+            }
+        },
+        {
+            "name": "ui_clipboard_get",
+            "description": "Read the device's general pasteboard text (~50ms).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "ui_clipboard_set",
+            "description": "Set the device's general pasteboard text (~50ms).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "ui_stop",
+            "description": "Explicitly stop the keep-alive displayservice media stream and AX subscription when a UI task completes.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -252,6 +378,63 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                         "bundle_id": args["bundle_id"].as_str(),
                         "kill_existing": args["kill_existing"].as_bool().unwrap_or(false),
                     }),
+                    "ui_tree" => json!({
+                        "op": "ui_tree",
+                        "full": args["full"].as_bool().unwrap_or(false),
+                        "timeout_ms": args["timeout_ms"].as_u64().unwrap_or(3500),
+                        "offscreen": args["offscreen"].as_bool().unwrap_or(false),
+                        "all_apps": args["all_apps"].as_bool().unwrap_or(false),
+                        "fallback_png": args["fallback_png"].as_str(),
+                    }),
+                    "ui_ask" => json!({
+                        "op": "ui_ask",
+                        "id": args["id"].as_str(),
+                        "attr": args["attr"].as_str(),
+                        "timeout_ms": args["timeout_ms"].as_u64().unwrap_or(2000),
+                    }),
+                    "ui_tap" => json!({
+                        "op": "ui_tap",
+                        "x": args["x"].as_f64(),
+                        "y": args["y"].as_f64(),
+                        "id": args["id"].as_str(),
+                        "ax": args["ax"].as_bool().unwrap_or(false),
+                        "hold_ms": args["hold_ms"].as_u64().unwrap_or(50),
+                        "double": args["double"].as_bool().unwrap_or(false),
+                    }),
+                    "ui_ax_action" => json!({
+                        "op": "ui_ax_action",
+                        "id": args["id"].as_str(),
+                        "action": args["action"].as_str(),
+                    }),
+                    "ui_swipe" => json!({
+                        "op": "ui_swipe",
+                        "x1": args["x1"].as_f64(),
+                        "y1": args["y1"].as_f64(),
+                        "x2": args["x2"].as_f64(),
+                        "y2": args["y2"].as_f64(),
+                        "duration_ms": args["duration_ms"].as_u64().unwrap_or(350),
+                        "flick": args["flick"].as_bool().unwrap_or(false),
+                    }),
+                    "ui_type" => json!({
+                        "op": "ui_type",
+                        "text": args["text"].as_str(),
+                        "submit": args["submit"].as_bool().unwrap_or(false),
+                    }),
+                    "ui_key" => json!({
+                        "op": "ui_key",
+                        "key": args["key"].as_str(),
+                    }),
+                    "ui_button" => json!({
+                        "op": "ui_button",
+                        "button": args["button"].as_str(),
+                        "hold_ms": args["hold_ms"].as_u64(),
+                    }),
+                    "ui_clipboard_get" => json!({ "op": "ui_clipboard_get" }),
+                    "ui_clipboard_set" => json!({
+                        "op": "ui_clipboard_set",
+                        "text": args["text"].as_str(),
+                    }),
+                    "ui_stop" => json!({ "op": "ui_stop" }),
                     other => json!({ "op": other }),
                 };
                 let res = call_shared_daemon(&op_req).await;

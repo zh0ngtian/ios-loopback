@@ -1,3 +1,5 @@
+use crate::ax::{AxAction, AxSession};
+use crate::ui::{self, InputSession, KEY_RETURN, KEY_V, MOD_COMMAND};
 use idevice::{
     ReadWrite, RsdService,
     afc::{AfcClient, opcode::AfcFopenMode},
@@ -20,6 +22,12 @@ use idevice::{
     syslog_relay::SyslogRelayClient,
     tcp::{adapter::Adapter, handle::AdapterHandle},
 };
+#[cfg(feature = "usb")]
+use idevice::{
+    IdeviceService,
+    core_device_proxy::CoreDeviceProxy,
+    usbmuxd::{Connection, UsbmuxdAddr},
+};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -41,9 +49,14 @@ pub struct TunnelSession {
     connected_at: Instant,
     host: IpAddr,
     port: u16,
+    client_ip: IpAddr,
+    server_ip: IpAddr,
     udid: Option<String>,
     product_version: Option<String>,
-    _pairing: RemotePairingClient<RpPairingSocket<TcpStream>>,
+    ax: Option<AxSession>,
+    input: Option<InputSession>,
+    screen_size: Option<(f64, f64)>,
+    _pairing: Option<RemotePairingClient<RpPairingSocket<TcpStream>>>,
 }
 
 pub fn resolve_endpoint(host: Option<&str>, port: Option<u16>) -> Result<SocketAddr, String> {
@@ -337,14 +350,84 @@ impl TunnelSession {
             connected_at: Instant::now(),
             host: addr.ip(),
             port: addr.port(),
+            client_ip: client,
+            server_ip: server,
             udid: None,
             product_version: None,
-            _pairing: rpc,
+            ax: None,
+            input: None,
+            screen_size: None,
+            _pairing: Some(rpc),
         };
         session
             .probe_lockdown()
             .await
             .map_err(ConnectAttemptError::Retryable)?;
+        Ok(session)
+    }
+
+    #[cfg(feature = "usb")]
+    pub async fn connect_usb() -> Result<Self, String> {
+        let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("usbmuxd addr: {e}"))?;
+        let mut mux = addr
+            .connect(0)
+            .await
+            .map_err(|e| format!("usbmuxd connect: {e}"))?;
+        let devs = mux
+            .get_devices()
+            .await
+            .map_err(|e| format!("usbmuxd get_devices: {e}"))?;
+        let usb = devs
+            .into_iter()
+            .find(|d| d.connection_type == Connection::Usb)
+            .ok_or_else(|| "no USB iOS device connected".to_string())?;
+        let provider = usb.to_provider(addr, "ios-loopback");
+        let proxy = timeout(Duration::from_secs(10), CoreDeviceProxy::connect(&provider))
+            .await
+            .map_err(|_| "USB CoreDeviceProxy connect timed out".to_string())?
+            .map_err(|e| format!("USB CoreDeviceProxy connect failed: {e}"))?;
+        let rsd_port = proxy.tunnel_info().server_rsd_port;
+        let client_ip: IpAddr = proxy
+            .tunnel_info()
+            .client_address
+            .parse()
+            .map_err(|e| format!("parse client_address: {e}"))?;
+        let server_ip: IpAddr = proxy
+            .tunnel_info()
+            .server_address
+            .parse()
+            .map_err(|e| format!("parse server_address: {e}"))?;
+        let adapter = proxy
+            .create_software_tunnel()
+            .map_err(|e| format!("create_software_tunnel: {e}"))?;
+        let mut handle = adapter.to_async_handle();
+        let dur = Duration::from_secs(6);
+        let rsd_stream = timeout(dur, handle.connect(rsd_port))
+            .await
+            .map_err(|_| "USB RSD connect timed out".to_string())?
+            .map_err(|e| format!("USB RSD connect failed: {e}"))?;
+        let handshake = timeout(dur, RsdHandshake::new(rsd_stream))
+            .await
+            .map_err(|_| "USB RSD handshake timed out".to_string())?
+            .map_err(|e| format!("USB RSD handshake failed: {e}"))?;
+
+        let mut session = Self {
+            adapter: handle,
+            rsd_port,
+            handshake,
+            connected_at: Instant::now(),
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            client_ip,
+            server_ip,
+            udid: Some(usb.udid),
+            product_version: None,
+            ax: None,
+            input: None,
+            screen_size: None,
+            _pairing: None,
+        };
+        session.probe_lockdown().await?;
         Ok(session)
     }
 
@@ -414,11 +497,13 @@ impl TunnelSession {
         self.probe_lockdown().await?;
         Ok(json!({
             "connected": true,
-            "endpoint": format!("{}:{}", self.host, self.port),
+            "endpoint": if self.port == 0 { "usb".to_string() } else { format!("{}:{}", self.host, self.port) },
             "services": self.handshake.services.len(),
             "product_version": self.product_version,
             "udid": self.udid,
             "uptime_secs": self.connected_at.elapsed().as_secs(),
+            "ax_active": self.ax.as_ref().is_some_and(|a| !a.is_closed()),
+            "input_active": self.input.is_some(),
         }))
     }
 
@@ -887,6 +972,16 @@ impl TunnelSession {
     }
 
     pub async fn screenshot(&mut self, out_path: &str) -> Result<Value, String> {
+        let t0 = Instant::now();
+        if let Ok(png) = ui::fast_screenshot_png(&mut self.adapter, &mut self.handshake).await {
+            fs::write(out_path, &png).map_err(|e| format!("write {out_path}: {e}"))?;
+            return Ok(json!({
+                "path": out_path,
+                "bytes": png.len(),
+                "source": "screencaptureservice",
+                "elapsed_ms": t0.elapsed().as_millis(),
+            }));
+        }
         let mut dvt = self.connect_dvt().await?;
         let mut sc = ScreenshotClient::new(&mut dvt)
             .await
@@ -899,7 +994,259 @@ impl TunnelSession {
         Ok(json!({
             "path": out_path,
             "bytes": png.len(),
+            "source": "dvt",
+            "elapsed_ms": t0.elapsed().as_millis(),
         }))
+    }
+
+    async fn ensure_ax(&mut self) -> Result<&mut AxSession, String> {
+        if self.ax.as_ref().is_some_and(|a| a.is_closed()) {
+            self.ax = None;
+        }
+        if self.ax.is_none() {
+            let ax = AxSession::open(&mut self.adapter, &self.handshake).await?;
+            self.ax = Some(ax);
+        }
+        Ok(self.ax.as_mut().unwrap())
+    }
+
+    async fn ensure_screen_size(&mut self) -> Result<(f64, f64), String> {
+        if let Some(sz) = self.screen_size {
+            return Ok(sz);
+        }
+        if let Some(sz) = self.ax.as_ref().and_then(|a| a.last_screen_size) {
+            self.screen_size = Some(sz);
+            return Ok(sz);
+        }
+        let sz = ui::get_screen_size(&mut self.adapter, &mut self.handshake).await?;
+        self.screen_size = Some(sz);
+        Ok(sz)
+    }
+
+    async fn ensure_input(&mut self) -> Result<&mut InputSession, String> {
+        if self.input.is_none() {
+            let inp = InputSession::open(
+                &mut self.adapter,
+                &mut self.handshake,
+                self.client_ip,
+                self.server_ip,
+            )
+            .await?;
+            self.input = Some(inp);
+        }
+        Ok(self.input.as_mut().unwrap())
+    }
+
+    pub async fn ui_tree(
+        &mut self,
+        full: bool,
+        timeout_ms: u64,
+        include_offscreen: bool,
+        all_apps: bool,
+        fallback_png: Option<&str>,
+    ) -> Result<Value, String> {
+        let res = {
+            let ax = self.ensure_ax().await?;
+            ax.read_tree(full, timeout_ms, include_offscreen, all_apps)
+                .await
+        };
+        match res {
+            Ok(v) => {
+                if let (Some(w), Some(h)) = (v["width"].as_f64(), v["height"].as_f64()) {
+                    if w > 0.0 && h > 0.0 {
+                        self.screen_size = Some((w, h));
+                    }
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if let Some(path) = fallback_png {
+                    let cap = self.screenshot(path).await?;
+                    return Ok(json!({
+                        "fallback": "screenshot",
+                        "ax_error": e,
+                        "screenshot": cap,
+                    }));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn ui_ask(
+        &mut self,
+        id: &str,
+        attr: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let ax = self.ensure_ax().await?;
+        ax.ask(id, attr, timeout_ms).await
+    }
+
+    pub async fn ui_ax_action(&mut self, id: &str, action_name: &str) -> Result<Value, String> {
+        let action = AxAction::parse(action_name)?;
+        let ax = self.ensure_ax().await?;
+        ax.perform_action(id, action).await
+    }
+
+    pub async fn ui_tap(
+        &mut self,
+        x: Option<f64>,
+        y: Option<f64>,
+        id: Option<&str>,
+        use_ax: bool,
+        hold_ms: u64,
+        double: bool,
+    ) -> Result<Value, String> {
+        if use_ax {
+            let el_id = id.ok_or("--ax tap requires --id <ELEMENT_ID>")?;
+            return self.ui_ax_action(el_id, "press").await;
+        }
+        let t0 = Instant::now();
+        let (tx, ty, label) = if let Some(el_id) = id {
+            let ax = self
+                .ax
+                .as_ref()
+                .ok_or("no cached AX tree; run `ui tree` first before tapping by --id")?;
+            let el = ax.resolve_element(el_id)?;
+            let frame = el
+                .frame
+                .ok_or_else(|| format!("element `{el_id}` has no frame; pass coordinates or use --ax"))?;
+            let (cx, cy) = frame.center();
+            (cx, cy, el.label)
+        } else {
+            match (x, y) {
+                (Some(x), Some(y)) => (x, y, None),
+                _ => return Err("provide coordinates <X> <Y> or --id <ELEMENT_ID>".into()),
+            }
+        };
+        let screen = self.ensure_screen_size().await?;
+        let was_warm = self.input.is_some();
+        let inp = self.ensure_input().await?;
+        inp.tap(screen, tx, ty, hold_ms, double).await?;
+        Ok(json!({
+            "tapped": true,
+            "x": tx,
+            "y": ty,
+            "double": double,
+            "label": label,
+            "input_method": "hid",
+            "session_warm": was_warm,
+            "screen": [screen.0, screen.1],
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_swipe(
+        &mut self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        duration_ms: u64,
+        flick: bool,
+    ) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let screen = self.ensure_screen_size().await?;
+        let was_warm = self.input.is_some();
+        let inp = self.ensure_input().await?;
+        inp.swipe(screen, (x1, y1), (x2, y2), duration_ms, flick)
+            .await?;
+        Ok(json!({
+            "swiped": true,
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "duration_ms": duration_ms,
+            "flick": flick,
+            "session_warm": was_warm,
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_key(&mut self, combo: &str) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let parsed = ui::parse_key_combo(combo)?;
+        let inp = self.ensure_input().await?;
+        inp.press_keys(&[parsed]).await?;
+        Ok(json!({
+            "pressed": combo,
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_type(&mut self, text: &str, submit: bool) -> Result<Value, String> {
+        let t0 = Instant::now();
+        ui::clipboard_set(&mut self.adapter, &mut self.handshake, text).await?;
+        let mut combos = vec![(KEY_V, vec![MOD_COMMAND])];
+        if submit {
+            combos.push((KEY_RETURN, vec![]));
+        }
+        let inp = self.ensure_input().await?;
+        inp.press_keys(&combos).await?;
+        Ok(json!({
+            "typed": true,
+            "chars": text.chars().count(),
+            "submitted": submit,
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_button(&mut self, name: &str, hold_ms: Option<u64>) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let inp = self.ensure_input().await?;
+        inp.button(name, hold_ms).await?;
+        Ok(json!({
+            "button": name,
+            "pressed": true,
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_clipboard_get(&mut self) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let (text, change_count) =
+            ui::clipboard_get(&mut self.adapter, &mut self.handshake).await?;
+        Ok(json!({
+            "text": text,
+            "change_count": change_count,
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_clipboard_set(&mut self, text: &str) -> Result<Value, String> {
+        let t0 = Instant::now();
+        ui::clipboard_set(&mut self.adapter, &mut self.handshake, text).await?;
+        Ok(json!({
+            "set": true,
+            "chars": text.chars().count(),
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_stop(&mut self) -> Result<Value, String> {
+        let had_input = self.input.is_some();
+        let had_ax = self.ax.is_some();
+        if let Some(inp) = self.input.take() {
+            inp.close().await;
+        }
+        self.ax = None;
+        Ok(json!({
+            "stopped": true,
+            "input_was_active": had_input,
+            "ax_was_active": had_ax,
+        }))
+    }
+
+    pub async fn cleanup_idle_input(&mut self, max_idle: Duration) {
+        let stale = self
+            .input
+            .as_ref()
+            .is_some_and(|inp| inp.last_used.elapsed() >= max_idle);
+        if stale {
+            if let Some(inp) = self.input.take() {
+                inp.close().await;
+            }
+        }
     }
 
     pub async fn set_location(&mut self, lat: f64, lon: f64) -> Result<Value, String> {

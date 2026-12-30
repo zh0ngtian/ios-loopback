@@ -645,6 +645,7 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "hkdf",
  "hmac",
@@ -668,6 +669,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "web-time",
  "x25519-dalek",
 ]
 
@@ -709,13 +711,14 @@ dependencies = [
 
 [[package]]
 name = "ios-loopback"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "idevice",
  "plist",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1728,6 +1731,16 @@ dependencies = [
  "js-sys",
  "parking_lot",
  "pin-project-lite",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
  "wasm-bindgen",
 ]
 
