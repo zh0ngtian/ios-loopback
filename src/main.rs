@@ -53,16 +53,21 @@ DEVELOPER SERVICES (requires Developer Mode + mounted DDI):
                                   Launch app via DVT ProcessControl
 
 UI AUTOMATION (watermark-free, no XCUITest / no passcode prompt; requires mounted DDI):
-  ui tree [--full] [--offscreen] [--all-apps] [--timeout-ms N] [--fallback-png OUT]
+  ui tree [--full] [--visible-only] [--offscreen] [--all-apps] [--filter SUBSTR] [--role ROLE] [--max-elements N] [--timeout-ms N] [--fallback-png OUT]
                                   Read structured accessibility tree (~1.1s 1st pass, ~1.4s --full)
+  ui find <TEXT> [--role ROLE] [--exact] [--refresh] [--timeout-ms N]
+                                  Find element in cached/fresh tree (exact & in_view first, returns alternatives)
   ui ask <ID> <ATTR>              Query one element attribute (~20-60ms, bypasses 1.1s debounce)
-  ui tap (<X> <Y> | --id <ID>) [--ax] [--hold-ms N] [--double]
+  ui tap (<X> <Y> | --id <ID> | --text <TEXT>) [--role ROLE] [--ax] [--hold-ms N] [--double]
                                   Synthetic touch (~60-100ms warm) or --ax native Press (~30-60ms)
   ui action <ID> <press|scroll_down|scroll_up>
                                   Invoke native AXPTranslator action (zero displayservice overhead)
+  ui page <down|up|left|right> [--distance F] [--no-read] [--timeout-ms N]
+                                  Controlled 2/3-screen scroll (no momentum) with moved/at_end detection
   ui swipe <X1> <Y1> <X2> <Y2> [--duration-ms N] [--flick]
                                   Smooth touch drag (default Place, or --flick for momentum scroll)
-  ui type <TEXT> [--submit]       Paste UTF-8 text via PasteboardService + Cmd+V
+  ui type <TEXT> [--clear] [--submit]
+                                  Paste UTF-8 text via PasteboardService + Cmd+V (--clear does Cmd+A+Backspace first)
   ui key <COMBO>                  Send HID key combo (e.g. return, backspace, cmd+a, cmd+v)
   ui button <home|lock|vol_up|vol_down> [--hold-ms N]
                                   Press hardware button via Indigo HID
@@ -123,6 +128,10 @@ async fn run_cli() -> Result<(), String> {
 
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        return Ok(());
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("ios-loopback {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -378,14 +387,46 @@ async fn run_cli() -> Result<(), String> {
                     let mut full = false;
                     let mut offscreen = false;
                     let mut all_apps = false;
+                    let mut filter: Option<String> = None;
+                    let mut role: Option<String> = None;
+                    let mut max_elements: Option<u64> = None;
                     let mut timeout_ms = 3500u64;
                     let mut fallback_png: Option<String> = None;
                     let mut i = 0;
                     while i < sub_rest.len() {
                         match sub_rest[i].as_str() {
                             "--full" => { full = true; i += 1; }
+                            "--visible-only" => { offscreen = false; i += 1; }
                             "--offscreen" => { offscreen = true; i += 1; }
                             "--all-apps" => { all_apps = true; i += 1; }
+                            "--filter" => {
+                                filter = Some(
+                                    sub_rest
+                                        .get(i + 1)
+                                        .ok_or("--filter requires substring")?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--role" => {
+                                role = Some(
+                                    sub_rest
+                                        .get(i + 1)
+                                        .ok_or("--role requires role name")?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--max-elements" => {
+                                max_elements = Some(
+                                    sub_rest
+                                        .get(i + 1)
+                                        .ok_or("--max-elements requires integer")?
+                                        .parse()
+                                        .map_err(|e| format!("invalid --max-elements: {e}"))?,
+                                );
+                                i += 2;
+                            }
                             "--timeout-ms" => {
                                 timeout_ms = sub_rest
                                     .get(i + 1)
@@ -411,8 +452,57 @@ async fn run_cli() -> Result<(), String> {
                         "full": full,
                         "offscreen": offscreen,
                         "all_apps": all_apps,
+                        "filter": filter,
+                        "role": role,
+                        "max_elements": max_elements,
                         "timeout_ms": timeout_ms,
                         "fallback_png": fallback_png,
+                    })
+                }
+                "find" => {
+                    let mut role: Option<String> = None;
+                    let mut exact = false;
+                    let mut refresh = false;
+                    let mut timeout_ms = 3500u64;
+                    let mut query_parts: Vec<String> = Vec::new();
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--role" => {
+                                role = Some(
+                                    sub_rest
+                                        .get(i + 1)
+                                        .ok_or("--role requires role name")?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--exact" => { exact = true; i += 1; }
+                            "--refresh" => { refresh = true; i += 1; }
+                            "--timeout-ms" => {
+                                timeout_ms = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--timeout-ms requires milliseconds")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+                                i += 2;
+                            }
+                            other => {
+                                query_parts.push(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    if query_parts.is_empty() {
+                        return Err("usage: ios-loopback ui find <TEXT> [--role ROLE] [--exact] [--refresh]".into());
+                    }
+                    json!({
+                        "op": "ui_find",
+                        "text": query_parts.join(" "),
+                        "role": role,
+                        "exact": exact,
+                        "refresh": refresh,
+                        "timeout_ms": timeout_ms,
                     })
                 }
                 "ask" => {
@@ -431,6 +521,8 @@ async fn run_cli() -> Result<(), String> {
                 }
                 "tap" => {
                     let mut id: Option<String> = None;
+                    let mut text: Option<String> = None;
+                    let mut role: Option<String> = None;
                     let mut use_ax = false;
                     let mut double = false;
                     let mut hold_ms = 50u64;
@@ -440,6 +532,14 @@ async fn run_cli() -> Result<(), String> {
                         match sub_rest[i].as_str() {
                             "--id" => {
                                 id = Some(sub_rest.get(i + 1).ok_or("--id requires value")?.clone());
+                                i += 2;
+                            }
+                            "--text" => {
+                                text = Some(sub_rest.get(i + 1).ok_or("--text requires value")?.clone());
+                                i += 2;
+                            }
+                            "--role" => {
+                                role = Some(sub_rest.get(i + 1).ok_or("--role requires value")?.clone());
                                 i += 2;
                             }
                             "--ax" => { use_ax = true; i += 1; }
@@ -466,9 +566,50 @@ async fn run_cli() -> Result<(), String> {
                         "x": coords.first().copied(),
                         "y": coords.get(1).copied(),
                         "id": id,
+                        "text": text,
+                        "role": role,
                         "ax": use_ax,
                         "hold_ms": hold_ms,
                         "double": double,
+                    })
+                }
+                "page" => {
+                    let mut direction = "down".to_string();
+                    let mut distance = 0.62f64;
+                    let mut read_after = true;
+                    let mut timeout_ms = 2500u64;
+                    let mut i = 0;
+                    while i < sub_rest.len() {
+                        match sub_rest[i].as_str() {
+                            "--distance" => {
+                                distance = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--distance requires fraction (0.2-0.85)")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --distance: {e}"))?;
+                                i += 2;
+                            }
+                            "--no-read" => { read_after = false; i += 1; }
+                            "--timeout-ms" => {
+                                timeout_ms = sub_rest
+                                    .get(i + 1)
+                                    .ok_or("--timeout-ms requires ms")?
+                                    .parse()
+                                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+                                i += 2;
+                            }
+                            other => {
+                                direction = other.to_string();
+                                i += 1;
+                            }
+                        }
+                    }
+                    json!({
+                        "op": "ui_page",
+                        "direction": direction,
+                        "distance": distance,
+                        "read_after": read_after,
+                        "timeout_ms": timeout_ms,
                     })
                 }
                 "swipe" => {
@@ -511,17 +652,19 @@ async fn run_cli() -> Result<(), String> {
                 }
                 "type" => {
                     let submit = sub_rest.iter().any(|a| a == "--submit");
+                    let clear = sub_rest.iter().any(|a| a == "--clear");
                     let text_parts: Vec<&str> = sub_rest
                         .iter()
-                        .filter(|a| a.as_str() != "--submit")
+                        .filter(|a| a.as_str() != "--submit" && a.as_str() != "--clear")
                         .map(String::as_str)
                         .collect();
                     if text_parts.is_empty() {
-                        return Err("usage: ios-loopback ui type <TEXT> [--submit]".into());
+                        return Err("usage: ios-loopback ui type <TEXT> [--clear] [--submit]".into());
                     }
                     json!({
                         "op": "ui_type",
                         "text": text_parts.join(" "),
+                        "clear": clear,
                         "submit": submit,
                     })
                 }
@@ -563,7 +706,7 @@ async fn run_cli() -> Result<(), String> {
                     }
                 }
                 "stop" => json!({ "op": "ui_stop" }),
-                _ => return Err("usage: ios-loopback ui <tree|ask|tap|action|swipe|type|key|button|clipboard|stop> ...".into()),
+                _ => return Err("usage: ios-loopback ui <tree|find|ask|tap|action|page|swipe|type|key|button|clipboard|stop> ...".into()),
             }
         }
         other => return Err(format!("unknown command: {other} (run --help)")),

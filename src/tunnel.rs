@@ -1,5 +1,5 @@
 use crate::ax::{AxAction, AxSession};
-use crate::ui::{self, InputSession, KEY_RETURN, KEY_V, MOD_COMMAND};
+use crate::ui::{self, InputSession, KEY_A, KEY_BACKSPACE, KEY_RETURN, KEY_V, MOD_COMMAND};
 use idevice::{
     ReadWrite, RsdService,
     afc::{AfcClient, opcode::AfcFopenMode},
@@ -30,6 +30,7 @@ use idevice::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env, fs,
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -973,28 +974,46 @@ impl TunnelSession {
 
     pub async fn screenshot(&mut self, out_path: &str) -> Result<Value, String> {
         let t0 = Instant::now();
-        if let Ok(png) = ui::fast_screenshot_png(&mut self.adapter, &mut self.handshake).await {
-            fs::write(out_path, &png).map_err(|e| format!("write {out_path}: {e}"))?;
-            return Ok(json!({
-                "path": out_path,
-                "bytes": png.len(),
-                "source": "screencaptureservice",
-                "elapsed_ms": t0.elapsed().as_millis(),
-            }));
-        }
-        let mut dvt = self.connect_dvt().await?;
-        let mut sc = ScreenshotClient::new(&mut dvt)
-            .await
-            .map_err(|e| format!("ScreenshotClient open failed: {e}"))?;
-        let png = timeout(Duration::from_secs(12), sc.take_screenshot())
-            .await
-            .map_err(|_| "take_screenshot timed out".to_string())?
-            .map_err(|e| format!("take_screenshot failed: {e}"))?;
+        let (png, source) =
+            if let Ok(png) = ui::fast_screenshot_png(&mut self.adapter, &mut self.handshake).await {
+                (png, "screencaptureservice")
+            } else {
+                let mut dvt = self.connect_dvt().await?;
+                let mut sc = ScreenshotClient::new(&mut dvt)
+                    .await
+                    .map_err(|e| format!("ScreenshotClient open failed: {e}"))?;
+                let png = timeout(Duration::from_secs(12), sc.take_screenshot())
+                    .await
+                    .map_err(|_| "take_screenshot timed out".to_string())?
+                    .map_err(|e| format!("take_screenshot failed: {e}"))?;
+                (png, "dvt")
+            };
         fs::write(out_path, &png).map_err(|e| format!("write {out_path}: {e}"))?;
+        let dims = ui::parse_png_dimensions(&png);
+        let logical = self.ensure_screen_size().await.ok();
+        let (scale, point_w, point_h) = match (dims, logical) {
+            (Some((pw, ph)), Some((lw, lh))) if lw > 0.0 && lh > 0.0 => {
+                let long_px = (pw.max(ph)) as f64;
+                let long_pt = lw.max(lh);
+                let raw_scale = long_px / long_pt;
+                let s = (raw_scale * 10.0).round() / 10.0;
+                let s = if s > 0.0 { s } else { 1.0 };
+                let pt_w = ((pw as f64 / s) * 10.0).round() / 10.0;
+                let pt_h = ((ph as f64 / s) * 10.0).round() / 10.0;
+                (Some(s), Some(pt_w), Some(pt_h))
+            }
+            (_, Some((lw, lh))) => (None, Some(lw), Some(lh)),
+            _ => (None, None, None),
+        };
         Ok(json!({
             "path": out_path,
             "bytes": png.len(),
-            "source": "dvt",
+            "source": source,
+            "pixel_width": dims.map(|d| d.0),
+            "pixel_height": dims.map(|d| d.1),
+            "point_width": point_w,
+            "point_height": point_h,
+            "scale": scale,
             "elapsed_ms": t0.elapsed().as_millis(),
         }))
     }
@@ -1043,12 +1062,23 @@ impl TunnelSession {
         timeout_ms: u64,
         include_offscreen: bool,
         all_apps: bool,
+        filter: Option<&str>,
+        role: Option<&str>,
+        max_elements: Option<usize>,
         fallback_png: Option<&str>,
     ) -> Result<Value, String> {
         let res = {
             let ax = self.ensure_ax().await?;
-            ax.read_tree(full, timeout_ms, include_offscreen, all_apps)
-                .await
+            ax.read_tree(
+                full,
+                timeout_ms,
+                include_offscreen,
+                all_apps,
+                filter,
+                role,
+                max_elements,
+            )
+            .await
         };
         match res {
             Ok(v) => {
@@ -1064,13 +1094,37 @@ impl TunnelSession {
                     let cap = self.screenshot(path).await?;
                     return Ok(json!({
                         "fallback": "screenshot",
+                        "channel_recommended": "ocr",
                         "ax_error": e,
                         "screenshot": cap,
+                        "hint": "AX tree timed out; use OCR on screenshot and divide pixel coordinates by screenshot.scale before ui tap, then return to ui tree on the next screen.",
                     }));
                 }
                 Err(e)
             }
         }
+    }
+
+    pub async fn ui_find(
+        &mut self,
+        query: &str,
+        role: Option<&str>,
+        exact: bool,
+        refresh: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let need_read = refresh
+            || self
+                .ax
+                .as_ref()
+                .is_none_or(|a| a.is_closed() || a.last_screen().is_none());
+        if need_read {
+            let _ = self
+                .ui_tree(false, timeout_ms, false, false, None, None, None, None)
+                .await?;
+        }
+        let ax = self.ensure_ax().await?;
+        ax.find_cached(query, role, exact)
     }
 
     pub async fn ui_ask(
@@ -1094,16 +1148,41 @@ impl TunnelSession {
         x: Option<f64>,
         y: Option<f64>,
         id: Option<&str>,
+        text: Option<&str>,
+        role: Option<&str>,
         use_ax: bool,
         hold_ms: u64,
         double: bool,
     ) -> Result<Value, String> {
+        let resolved_id_owned: Option<String> = if id.is_none() {
+            if let Some(q) = text {
+                let found = self.ui_find(q, role, false, false, 3000).await?;
+                if !found["found"].as_bool().unwrap_or(false) {
+                    return Err(format!(
+                        "no element matching `{q}` in cached tree (run `ui tree` or `ui find --refresh`)"
+                    ));
+                }
+                let vis = found["visibility"].as_str().unwrap_or("in_view");
+                if vis == "offscreen" && !use_ax {
+                    return Err(format!(
+                        "element matching `{q}` is offscreen; scroll it into view with `ui page` before tapping"
+                    ));
+                }
+                found["element"]["id"].as_str().map(String::from)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effective_id = id.or(resolved_id_owned.as_deref());
+
         if use_ax {
-            let el_id = id.ok_or("--ax tap requires --id <ELEMENT_ID>")?;
+            let el_id = effective_id.ok_or("--ax tap requires --id <ELEMENT_ID> or --text <TEXT>")?;
             return self.ui_ax_action(el_id, "press").await;
         }
         let t0 = Instant::now();
-        let (tx, ty, label) = if let Some(el_id) = id {
+        let (tx, ty, label) = if let Some(el_id) = effective_id {
             let ax = self
                 .ax
                 .as_ref()
@@ -1117,7 +1196,7 @@ impl TunnelSession {
         } else {
             match (x, y) {
                 (Some(x), Some(y)) => (x, y, None),
-                _ => return Err("provide coordinates <X> <Y> or --id <ELEMENT_ID>".into()),
+                _ => return Err("provide coordinates <X> <Y>, --id <ELEMENT_ID>, or --text <TEXT>".into()),
             }
         };
         let screen = self.ensure_screen_size().await?;
@@ -1133,6 +1212,133 @@ impl TunnelSession {
             "input_method": "hid",
             "session_warm": was_warm,
             "screen": [screen.0, screen.1],
+            "elapsed_ms": t0.elapsed().as_millis(),
+        }))
+    }
+
+    pub async fn ui_page(
+        &mut self,
+        direction: &str,
+        distance: f64,
+        read_after: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let t0 = Instant::now();
+        let dir = direction.trim().to_lowercase();
+        let frac = distance.clamp(0.2, 0.85);
+        let screen = self.ensure_screen_size().await?;
+        let (w, h) = screen;
+        let mid_x = (w * 0.5 * 10.0).round() / 10.0;
+        let mid_y = (h * 0.5 * 10.0).round() / 10.0;
+        let dy = (h * frac * 0.5).min(h * 0.36);
+        let dx = (w * frac * 0.5).min(w * 0.38);
+
+        let (from, to) = match dir.as_str() {
+            "down" => ((mid_x, (mid_y + dy).min(h - 80.0)), (mid_x, (mid_y - dy).max(90.0))),
+            "up" => ((mid_x, (mid_y - dy).max(90.0)), (mid_x, (mid_y + dy).min(h - 80.0))),
+            "right" => (((mid_x + dx).min(w - 20.0), mid_y), ((mid_x - dx).max(20.0), mid_y)),
+            "left" => (((mid_x - dx).max(20.0), mid_y), ((mid_x + dx).min(w - 20.0), mid_y)),
+            other => {
+                return Err(format!(
+                    "unknown page direction `{other}` (use down, up, left, right)"
+                ));
+            }
+        };
+
+        let mut before_fp = self
+            .ax
+            .as_ref()
+            .and_then(|a| a.last_screen())
+            .map(|s| s.visible_fingerprint());
+        let mut before_texts: HashSet<String> = self
+            .ax
+            .as_ref()
+            .and_then(|a| a.last_screen())
+            .map(|s| s.visible_texts().into_iter().collect())
+            .unwrap_or_default();
+
+        if read_after && before_fp.is_none() {
+            if self
+                .ui_tree(false, timeout_ms.min(2000), false, false, None, None, None, None)
+                .await
+                .is_ok()
+            {
+                before_fp = self
+                    .ax
+                    .as_ref()
+                    .and_then(|a| a.last_screen())
+                    .map(|s| s.visible_fingerprint());
+                before_texts = self
+                    .ax
+                    .as_ref()
+                    .and_then(|a| a.last_screen())
+                    .map(|s| s.visible_texts().into_iter().collect())
+                    .unwrap_or_default();
+            }
+        }
+
+        let inp = self.ensure_input().await?;
+        inp.swipe(screen, from, to, 420, false).await?;
+
+        if !read_after {
+            return Ok(json!({
+                "paged": true,
+                "direction": dir,
+                "from": [from.0, from.1],
+                "to": [to.0, to.1],
+                "moved": Value::Null,
+                "at_end": false,
+                "elapsed_ms": t0.elapsed().as_millis(),
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let post_ok = self
+            .ui_tree(false, timeout_ms, false, false, None, None, None, None)
+            .await
+            .is_ok();
+
+        if !post_ok {
+            return Ok(json!({
+                "paged": true,
+                "direction": dir,
+                "from": [from.0, from.1],
+                "to": [to.0, to.1],
+                "moved": Value::Null,
+                "at_end": false,
+                "channel_recommended": "ocr",
+                "hint": "Page gesture completed, but AX tree timed out afterward; take a screenshot to inspect this screen.",
+                "elapsed_ms": t0.elapsed().as_millis(),
+            }));
+        }
+
+        let (after_fp, after_texts) = self
+            .ax
+            .as_ref()
+            .and_then(|a| a.last_screen())
+            .map(|s| (s.visible_fingerprint(), s.visible_texts()))
+            .unwrap_or_default();
+        let moved = before_fp.as_ref().map(|b| *b != after_fp);
+        let at_end = moved == Some(false);
+        let new_texts: Vec<String> = after_texts
+            .into_iter()
+            .filter(|t| !before_texts.contains(t))
+            .collect();
+        let hint = if at_end {
+            Some("Content did not move (at_end=true); stop paging in this direction.")
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "paged": true,
+            "direction": dir,
+            "from": [from.0, from.1],
+            "to": [to.0, to.1],
+            "moved": moved,
+            "at_end": at_end,
+            "new_texts": new_texts,
+            "hint": hint,
             "elapsed_ms": t0.elapsed().as_millis(),
         }))
     }
@@ -1174,10 +1380,15 @@ impl TunnelSession {
         }))
     }
 
-    pub async fn ui_type(&mut self, text: &str, submit: bool) -> Result<Value, String> {
+    pub async fn ui_type(&mut self, text: &str, clear: bool, submit: bool) -> Result<Value, String> {
         let t0 = Instant::now();
         ui::clipboard_set(&mut self.adapter, &mut self.handshake, text).await?;
-        let mut combos = vec![(KEY_V, vec![MOD_COMMAND])];
+        let mut combos = Vec::new();
+        if clear {
+            combos.push((KEY_A, vec![MOD_COMMAND]));
+            combos.push((KEY_BACKSPACE, vec![]));
+        }
+        combos.push((KEY_V, vec![MOD_COMMAND]));
         if submit {
             combos.push((KEY_RETURN, vec![]));
         }
@@ -1186,6 +1397,7 @@ impl TunnelSession {
         Ok(json!({
             "typed": true,
             "chars": text.chars().count(),
+            "cleared": clear,
             "submitted": submit,
             "elapsed_ms": t0.elapsed().as_millis(),
         }))

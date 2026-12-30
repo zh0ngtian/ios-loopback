@@ -117,16 +117,34 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_tree",
-            "description": "Read the watermark-free structured accessibility tree via remoteAXService (~1.1s 1st pass; ~1.4s with full=true). Caches element IDs for fast ui_ask and ui_tap. Optional fallback_png captures a fast screenshot if the screen is animating and times out.",
+            "description": "Read the watermark-free structured accessibility tree via remoteAXService (~1.1s 1st pass; ~1.4s with full=true). Tags elements with visibility (in_view/partial/offscreen), returns channel_recommended ('tree' or 'ocr') and hints, and caches elements for ui_find, ui_ask, and ui_tap.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "full": { "type": "boolean", "description": "Wait for 2nd pass with accessibilityIdentifier/hint (default false)." },
                     "timeout_ms": { "type": "integer", "description": "Timeout in ms (default 3500; use e.g. 1600 with fallback_png on dynamic screens)." },
-                    "offscreen": { "type": "boolean", "description": "Include offscreen elements (default false)." },
+                    "offscreen": { "type": "boolean", "description": "Include offscreen elements (default false, visible only)." },
                     "all_apps": { "type": "boolean", "description": "Include background/system surfaces (default false, front app only)." },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter on label/value/identifier/hint." },
+                    "role": { "type": "string", "description": "Optional role filter (e.g. button, textfield, statictext)." },
+                    "max_elements": { "type": "integer", "description": "Optional cap on returned elements." },
                     "fallback_png": { "type": "string", "description": "Optional PNG path to capture automatically if AX tree times out." }
                 }
+            }
+        },
+        {
+            "name": "ui_find",
+            "description": "Find an element by text in the cached (or refreshed) accessibility tree, ranking exact and in_view matches first and returning alternatives + visibility + is_text_input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Label, accessibility identifier, value, or substring to search for." },
+                    "role": { "type": "string", "description": "Optional role filter (e.g. button, textfield)." },
+                    "exact": { "type": "boolean", "description": "Exact match only (default false)." },
+                    "refresh": { "type": "boolean", "description": "Re-read ui_tree before searching (default false)." },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["text"]
             }
         },
         {
@@ -144,14 +162,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_tap",
-            "description": "Watermark-free synthetic tap (~60-100ms when warm) decoupled from tree reading. Pass (x, y) logical points OR element id from ui_tree. Set ax=true with id for ~30-60ms native AX Press without opening displayservice.",
+            "description": "Watermark-free synthetic tap (~60-100ms when warm). Pass (x, y) logical points, element id, or text from the cached tree. Set ax=true with id/text for ~30-60ms native AX Press without opening displayservice.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "x": { "type": "number" },
                     "y": { "type": "number" },
-                    "id": { "type": "string", "description": "Element ID from ui_tree." },
-                    "ax": { "type": "boolean", "description": "Use native AXPTranslator Press instead of HID touch (requires id)." },
+                    "id": { "type": "string", "description": "Element ID from ui_tree / ui_find." },
+                    "text": { "type": "string", "description": "Resolve element by text from cached tree (refuses offscreen elements)." },
+                    "role": { "type": "string", "description": "Optional role filter when using text." },
+                    "ax": { "type": "boolean", "description": "Use native AXPTranslator Press instead of HID touch (requires id or text)." },
                     "hold_ms": { "type": "integer", "description": "Touch hold duration in ms (default 50; e.g. 600 for long press)." },
                     "double": { "type": "boolean", "description": "Double-tap (default false)." }
                 }
@@ -167,6 +187,19 @@ fn tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["press", "scroll_down", "scroll_up"] }
                 },
                 "required": ["id", "action"]
+            }
+        },
+        {
+            "name": "ui_page",
+            "description": "Controlled ~2/3-screen scroll (no momentum) with moved/at_end detection and newly revealed texts. Prefer ui_page over ui_swipe for reading long lists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["down", "up", "left", "right"], "description": "Content scroll direction (default down)." },
+                    "distance": { "type": "number", "description": "Screen fraction 0.2-0.85 (default 0.62)." },
+                    "read_after": { "type": "boolean", "description": "Read tree after paging to compute moved/at_end/new_texts (default true)." },
+                    "timeout_ms": { "type": "integer" }
+                }
             }
         },
         {
@@ -187,11 +220,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_type",
-            "description": "Input UTF-8 text (including Chinese/emoji) into the focused field via PasteboardService + Cmd+V.",
+            "description": "Input UTF-8 text (including Chinese/emoji) into the focused field via PasteboardService + Cmd+V. Set clear=true to replace existing text (Cmd+A + Backspace first).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
+                    "clear": { "type": "boolean", "description": "Select all and delete before pasting (default false)." },
                     "submit": { "type": "boolean", "description": "Press Return after pasting (default false)." }
                 },
                 "required": ["text"]
@@ -384,7 +418,18 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                         "timeout_ms": args["timeout_ms"].as_u64().unwrap_or(3500),
                         "offscreen": args["offscreen"].as_bool().unwrap_or(false),
                         "all_apps": args["all_apps"].as_bool().unwrap_or(false),
+                        "filter": args["filter"].as_str(),
+                        "role": args["role"].as_str(),
+                        "max_elements": args["max_elements"].as_u64(),
                         "fallback_png": args["fallback_png"].as_str(),
+                    }),
+                    "ui_find" => json!({
+                        "op": "ui_find",
+                        "text": args["text"].as_str(),
+                        "role": args["role"].as_str(),
+                        "exact": args["exact"].as_bool().unwrap_or(false),
+                        "refresh": args["refresh"].as_bool().unwrap_or(false),
+                        "timeout_ms": args["timeout_ms"].as_u64().unwrap_or(3500),
                     }),
                     "ui_ask" => json!({
                         "op": "ui_ask",
@@ -397,6 +442,8 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                         "x": args["x"].as_f64(),
                         "y": args["y"].as_f64(),
                         "id": args["id"].as_str(),
+                        "text": args["text"].as_str(),
+                        "role": args["role"].as_str(),
                         "ax": args["ax"].as_bool().unwrap_or(false),
                         "hold_ms": args["hold_ms"].as_u64().unwrap_or(50),
                         "double": args["double"].as_bool().unwrap_or(false),
@@ -405,6 +452,13 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                         "op": "ui_ax_action",
                         "id": args["id"].as_str(),
                         "action": args["action"].as_str(),
+                    }),
+                    "ui_page" => json!({
+                        "op": "ui_page",
+                        "direction": args["direction"].as_str().unwrap_or("down"),
+                        "distance": args["distance"].as_f64().unwrap_or(0.62),
+                        "read_after": args["read_after"].as_bool().unwrap_or(true),
+                        "timeout_ms": args["timeout_ms"].as_u64().unwrap_or(2500),
                     }),
                     "ui_swipe" => json!({
                         "op": "ui_swipe",
@@ -418,6 +472,7 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
                     "ui_type" => json!({
                         "op": "ui_type",
                         "text": args["text"].as_str(),
+                        "clear": args["clear"].as_bool().unwrap_or(false),
                         "submit": args["submit"].as_bool().unwrap_or(false),
                     }),
                     "ui_key" => json!({

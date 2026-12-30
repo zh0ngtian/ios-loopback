@@ -225,10 +225,32 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
             let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(3500);
             let offscreen = req["offscreen"].as_bool().unwrap_or(false);
             let all_apps = req["all_apps"].as_bool().unwrap_or(false);
+            let filter = req["filter"].as_str();
+            let role = req["role"].as_str();
+            let max_elements = req["max_elements"].as_u64().map(|n| n as usize);
             let fallback_png = req["fallback_png"].as_str();
-            s.ui_tree(full, timeout_ms, offscreen, all_apps, fallback_png)
-                .await
+            s.ui_tree(
+                full,
+                timeout_ms,
+                offscreen,
+                all_apps,
+                filter,
+                role,
+                max_elements,
+                fallback_png,
+            )
+            .await
         }
+        "ui_find" => match req["text"].as_str() {
+            Some(text) => {
+                let role = req["role"].as_str();
+                let exact = req["exact"].as_bool().unwrap_or(false);
+                let refresh = req["refresh"].as_bool().unwrap_or(false);
+                let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(3500);
+                s.ui_find(text, role, exact, refresh, timeout_ms).await
+            }
+            None => Err("missing text".into()),
+        },
         "ui_ask" => match (req["id"].as_str(), req["attr"].as_str()) {
             (Some(id), Some(attr)) => {
                 let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(2000);
@@ -244,10 +266,19 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
             let x = req["x"].as_f64();
             let y = req["y"].as_f64();
             let id = req["id"].as_str();
+            let text = req["text"].as_str();
+            let role = req["role"].as_str();
             let use_ax = req["ax"].as_bool().unwrap_or(false);
             let hold_ms = req["hold_ms"].as_u64().unwrap_or(50);
             let double = req["double"].as_bool().unwrap_or(false);
-            s.ui_tap(x, y, id, use_ax, hold_ms, double).await
+            s.ui_tap(x, y, id, text, role, use_ax, hold_ms, double).await
+        }
+        "ui_page" => {
+            let dir = req["direction"].as_str().unwrap_or("down");
+            let distance = req["distance"].as_f64().unwrap_or(0.62);
+            let read_after = req["read_after"].as_bool().unwrap_or(true);
+            let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(2500);
+            s.ui_page(dir, distance, read_after, timeout_ms).await
         }
         "ui_swipe" => match (
             req["x1"].as_f64(),
@@ -264,8 +295,9 @@ pub async fn dispatch_op(session_slot: &Arc<Mutex<Option<TunnelSession>>>, req: 
         },
         "ui_type" => match req["text"].as_str() {
             Some(text) => {
+                let clear = req["clear"].as_bool().unwrap_or(false);
                 let submit = req["submit"].as_bool().unwrap_or(false);
-                s.ui_type(text, submit).await
+                s.ui_type(text, clear, submit).await
             }
             None => Err("missing text".into()),
         },

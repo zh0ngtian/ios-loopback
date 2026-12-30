@@ -706,12 +706,30 @@ impl Rect {
         self.w.max(0.0) * self.h.max(0.0)
     }
 
-    fn intersects(&self, other: &Rect) -> bool {
+    fn intersection_area(&self, other: &Rect) -> f64 {
         let x1 = self.x.max(other.x);
         let y1 = self.y.max(other.y);
         let x2 = (self.x + self.w).min(other.x + other.w);
         let y2 = (self.y + self.h).min(other.y + other.h);
-        x2 > x1 && y2 > y1
+        (x2 - x1).max(0.0) * (y2 - y1).max(0.0)
+    }
+
+    pub fn visibility(&self, bounds: &Rect) -> &'static str {
+        let area = self.area();
+        if area <= 0.0 {
+            return "offscreen";
+        }
+        if bounds.area() <= 0.0 {
+            return "in_view";
+        }
+        let inter = self.intersection_area(bounds);
+        if inter <= 0.0 {
+            "offscreen"
+        } else if inter >= area * 0.90 {
+            "in_view"
+        } else {
+            "partial"
+        }
     }
 
     pub fn parse(s: &str) -> Option<Rect> {
@@ -754,6 +772,7 @@ pub struct Element {
     pub frame: Option<Rect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center: Option<[f64; 2]>,
+    pub visibility: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub traits: Vec<String>,
     pub enabled: bool,
@@ -761,6 +780,8 @@ pub struct Element {
     pub selected: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub focused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_text_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub depth: u32,
@@ -919,11 +940,12 @@ impl Screen {
                         .or_else(|| trimmed_text(raw.attrs.get(&attrs::LABEL_PLAIN))),
                 });
             }
-            let on_screen = match (&frame, bounds.area() > 0.0) {
-                (Some(f), true) => f.intersects(&bounds),
-                (Some(f), false) => f.area() > 0.0,
-                (None, _) => raw.is_application,
+            let visibility = match (&frame, raw.is_application) {
+                (Some(f), _) => f.visibility(&bounds),
+                (None, true) => "in_view",
+                (None, false) => "offscreen",
             };
+            let on_screen = visibility != "offscreen";
             if !on_screen && !include_offscreen && !raw.is_application {
                 continue;
             }
@@ -931,19 +953,25 @@ impl Screen {
                 .or_else(|| trimmed_text(raw.attrs.get(&attrs::LABEL_PLAIN)));
             let value = value_text(raw.attrs.get(&attrs::VALUE));
             let has_text = label.is_some() || value.as_ref().is_some_and(|v| !v.trim().is_empty());
+            let role = attrs::role_name(role_num, bits, raw.is_application, has_text).to_string();
+            let is_text_input = matches!(
+                role.as_str(),
+                "textfield" | "textview" | "searchfield" | "securetextfield"
+            ) || (bits & attrs::traits::IS_EDITING != 0);
             let center = frame.map(|f| {
                 let (cx, cy) = f.center();
                 [cx, cy]
             });
             elements.push(Element {
                 id,
-                role: attrs::role_name(role_num, bits, raw.is_application, has_text).to_string(),
+                role,
                 label,
                 value,
                 identifier: trimmed_text(raw.attrs.get(&attrs::IDENTIFIER)),
                 hint: trimmed_text(raw.attrs.get(&attrs::HINT)),
                 frame,
                 center,
+                visibility: visibility.to_string(),
                 traits: attrs::trait_names(bits)
                     .into_iter()
                     .map(String::from)
@@ -951,6 +979,7 @@ impl Screen {
                 enabled: bits & attrs::traits::NOT_ENABLED == 0,
                 selected: bits & attrs::traits::SELECTED != 0,
                 focused: bits & attrs::traits::IS_EDITING != 0,
+                is_text_input,
                 parent,
                 depth,
                 pid: key.pid,
@@ -972,6 +1001,103 @@ impl Screen {
             apps,
             elements,
         }
+    }
+
+    pub fn visible_fingerprint(&self) -> Vec<(String, String, i32)> {
+        self.elements
+            .iter()
+            .filter(|e| e.role != "application" && e.visibility != "offscreen")
+            .filter(|e| e.frame.map(|f| f.y >= 60.0).unwrap_or(true))
+            .filter_map(|e| {
+                let text = e
+                    .label
+                    .as_deref()
+                    .or(e.value.as_deref())
+                    .or(e.identifier.as_deref())?;
+                let y_bucket = e.frame.map(|f| (f.y / 4.0).round() as i32).unwrap_or(0);
+                Some((e.role.clone(), text.to_string(), y_bucket))
+            })
+            .collect()
+    }
+
+    pub fn visible_texts(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for e in &self.elements {
+            if e.role == "application" || e.visibility == "offscreen" {
+                continue;
+            }
+            if e.frame.is_some_and(|f| f.y < 60.0) {
+                continue;
+            }
+            for t in [e.label.as_deref(), e.value.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn find_matches(&self, query: &str, role: Option<&str>, exact: bool) -> Vec<(u8, u8, &Element)> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let role_q = role.map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty());
+        let mut ranked: Vec<(u8, u8, &Element)> = Vec::new();
+
+        for el in &self.elements {
+            if el.role == "application" {
+                continue;
+            }
+            if let Some(ref rq) = role_q {
+                if !el.role.eq_ignore_ascii_case(rq) {
+                    continue;
+                }
+            }
+            let lbl = el.label.as_deref().map(str::to_lowercase);
+            let idf = el.identifier.as_deref().map(str::to_lowercase);
+            let val = el.value.as_deref().map(str::to_lowercase);
+            let hnt = el.hint.as_deref().map(str::to_lowercase);
+
+            let tier = if lbl.as_deref() == Some(q.as_str()) {
+                Some(0)
+            } else if idf.as_deref() == Some(q.as_str()) {
+                Some(1)
+            } else if val.as_deref() == Some(q.as_str()) {
+                Some(2)
+            } else if !exact {
+                if lbl.as_deref().is_some_and(|s| s.contains(&q)) {
+                    Some(3)
+                } else if idf.as_deref().is_some_and(|s| s.contains(&q)) {
+                    Some(4)
+                } else if val.as_deref().is_some_and(|s| s.contains(&q))
+                    || hnt.as_deref().is_some_and(|s| s.contains(&q))
+                {
+                    Some(5)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(t) = tier {
+                let vis_rank = match el.visibility.as_str() {
+                    "in_view" => 0,
+                    "partial" => 1,
+                    _ => 2,
+                };
+                ranked.push((t, vis_rank, el));
+            }
+        }
+        ranked.sort_by_key(|(t, v, el)| (*t, *v, el.depth));
+        ranked
     }
 }
 
@@ -1001,6 +1127,7 @@ pub struct AxSession {
     changed: watch::Receiver<u64>,
     task: tokio::task::JoinHandle<()>,
     elements_by_id: HashMap<String, CachedElement>,
+    last_screen: Option<Screen>,
     pub last_screen_size: Option<(f64, f64)>,
 }
 
@@ -1166,12 +1293,68 @@ impl AxSession {
             changed: changed_rx,
             task,
             elements_by_id: HashMap::new(),
+            last_screen: None,
             last_screen_size: None,
         })
     }
 
     pub fn is_closed(&self) -> bool {
         self.state.lock().unwrap().closed
+    }
+
+    pub fn last_screen(&self) -> Option<&Screen> {
+        self.last_screen.as_ref()
+    }
+
+    pub fn find_cached(&self, query: &str, role: Option<&str>, exact: bool) -> Result<Value, String> {
+        let screen = self
+            .last_screen
+            .as_ref()
+            .ok_or("no cached AX tree; run `ui tree` or pass `--refresh`")?;
+        let matches = screen.find_matches(query, role, exact);
+        if matches.is_empty() {
+            return Ok(json!({
+                "found": false,
+                "query": query,
+                "match_count": 0,
+                "element": Value::Null,
+                "alternatives": [],
+                "hint": "No element matched in cached tree; try --refresh, omit --exact, or check ui tree labels.",
+            }));
+        }
+        let best = matches[0].2;
+        let alts: Vec<Value> = matches
+            .iter()
+            .skip(1)
+            .take(5)
+            .map(|(_, _, el)| {
+                json!({
+                    "id": el.id,
+                    "role": el.role,
+                    "label": el.label,
+                    "value": el.value,
+                    "identifier": el.identifier,
+                    "visibility": el.visibility,
+                    "center": el.center,
+                })
+            })
+            .collect();
+        let hint = if best.visibility == "offscreen" {
+            Some("Best match is offscreen; use `ui page down/up` to scroll it into view before tapping.")
+        } else if matches.len() > 1 {
+            Some("Multiple matches found; verify `element` or pass `--role` to disambiguate.")
+        } else {
+            None
+        };
+        Ok(json!({
+            "found": true,
+            "query": query,
+            "match_count": matches.len(),
+            "element": best,
+            "visibility": best.visibility,
+            "alternatives": alts,
+            "hint": hint,
+        }))
     }
 
     pub fn resolve_element(&self, id: &str) -> Result<CachedElement, String> {
@@ -1197,6 +1380,9 @@ impl AxSession {
         timeout_ms: u64,
         include_offscreen: bool,
         all_apps: bool,
+        filter: Option<&str>,
+        role: Option<&str>,
+        max_elements: Option<usize>,
     ) -> Result<Value, String> {
         let t0 = Instant::now();
         let asked_at = {
@@ -1295,15 +1481,89 @@ impl AxSession {
             );
         }
 
-        Ok(json!({
+        let meaningful_count = screen
+            .elements
+            .iter()
+            .filter(|e| {
+                e.role != "application"
+                    && e.visibility != "offscreen"
+                    && (e.label.is_some()
+                        || e.value.as_ref().is_some_and(|v| !v.trim().is_empty())
+                        || e.identifier.is_some())
+            })
+            .count();
+        let channel_recommended = if meaningful_count >= 2 { "tree" } else { "ocr" };
+        let focused_id = screen
+            .elements
+            .iter()
+            .find(|e| e.focused)
+            .map(|e| e.id.clone());
+
+        let filter_q = filter
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let role_q = role
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let total_elements = screen.elements.len();
+        let mut filtered: Vec<&Element> = screen
+            .elements
+            .iter()
+            .filter(|el| {
+                if let Some(ref rq) = role_q {
+                    if !el.role.eq_ignore_ascii_case(rq) {
+                        return false;
+                    }
+                }
+                if let Some(ref fq) = filter_q {
+                    let hay = |o: &Option<String>| {
+                        o.as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(fq))
+                    };
+                    if !(hay(&el.label) || hay(&el.value) || hay(&el.identifier) || hay(&el.hint)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let truncated = if let Some(cap) = max_elements {
+            if filtered.len() > cap {
+                filtered.truncate(cap);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let hint = if channel_recommended == "ocr" {
+            Some("Sparse accessibility tree; capture `screenshot` (uses `scale` for pixel->point conversion) and OCR for this screen, then return to `ui tree` on the next screen.")
+        } else if truncated {
+            Some("Elements truncated by max_elements; narrow with --filter or --role instead of re-reading.")
+        } else {
+            None
+        };
+
+        let out = json!({
             "width": screen.width,
             "height": screen.height,
             "pass": pass,
             "elapsed_ms": t0.elapsed().as_millis(),
             "apps": screen.apps,
-            "element_count": screen.elements.len(),
-            "elements": screen.elements,
-        }))
+            "total_elements": total_elements,
+            "element_count": filtered.len(),
+            "truncated": truncated,
+            "channel_recommended": channel_recommended,
+            "focused_id": focused_id,
+            "hint": hint,
+            "elements": filtered,
+        });
+        self.last_screen = Some(screen);
+        Ok(out)
     }
 
     /// Single-element attribute query (~20-60 ms, bypasses the 1.1s tree debounce).
@@ -1440,5 +1700,57 @@ mod tests {
         assert_eq!(root.get("requestType").and_then(Ka::as_u64), Some(7));
         assert_eq!(root.get("actionType").and_then(Ka::as_u64), Some(5));
         assert_eq!(root.get("translation").and_then(ObjKey::from_ka), Some(key));
+    }
+
+    #[test]
+    fn classifies_rect_visibility() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 400.0, h: 800.0 };
+        assert_eq!(Rect { x: 10.0, y: 100.0, w: 100.0, h: 40.0 }.visibility(&bounds), "in_view");
+        assert_eq!(Rect { x: 10.0, y: 780.0, w: 100.0, h: 40.0 }.visibility(&bounds), "partial");
+        assert_eq!(Rect { x: 10.0, y: 900.0, w: 100.0, h: 40.0 }.visibility(&bounds), "offscreen");
+    }
+
+    #[test]
+    fn find_matches_prefers_exact_and_in_view() {
+        let make = |id: &str, role: &str, label: &str, vis: &str, y: f64| Element {
+            id: id.into(),
+            role: role.into(),
+            label: Some(label.into()),
+            value: None,
+            identifier: None,
+            hint: None,
+            frame: Some(Rect { x: 10.0, y, w: 80.0, h: 40.0 }),
+            center: Some([50.0, y + 20.0]),
+            visibility: vis.into(),
+            traits: vec![],
+            enabled: true,
+            selected: false,
+            focused: false,
+            is_text_input: false,
+            parent: None,
+            depth: 2,
+            pid: 1,
+            key: ObjKey { pid: 1, object_id: 1 },
+            app_pid: Some(1),
+        };
+        let screen = Screen {
+            width: 400.0,
+            height: 800.0,
+            apps: vec![],
+            elements: vec![
+                make("off", "button", "25", "offscreen", 900.0),
+                make("sub", "button", "25 items", "in_view", 120.0),
+                make("vis", "button", "25", "in_view", 200.0),
+            ],
+        };
+        let matches = screen.find_matches("25", None, false);
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].2.id, "vis");
+        assert_eq!(matches[1].2.id, "off");
+        assert_eq!(matches[2].2.id, "sub");
+
+        let exact = screen.find_matches("25", Some("button"), true);
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0].2.id, "vis");
     }
 }

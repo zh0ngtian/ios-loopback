@@ -45,8 +45,21 @@ pub const MOD_CONTROL: u64 = 0xE0;
 pub const MOD_SHIFT: u64 = 0xE1;
 pub const MOD_OPTION: u64 = 0xE2;
 pub const MOD_COMMAND: u64 = 0xE3;
+pub const KEY_A: u64 = 0x04;
 pub const KEY_RETURN: u64 = 0x28;
+pub const KEY_BACKSPACE: u64 = 0x2A;
 pub const KEY_V: u64 = 0x19;
+
+/// Parse pixel `(width, height)` from a PNG header's IHDR chunk.
+pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 24 || &png[0..8] != MAGIC || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
 
 fn coredevice_request(feature: &str, input: Dictionary, action: Option<&str>) -> Dictionary {
     let mut version = Dictionary::new();
@@ -160,25 +173,19 @@ pub async fn get_screen_size(
     let num = |v: &plist::Value| {
         v.as_real()
             .or_else(|| v.as_signed_integer().map(|i| i as f64))
+            .or_else(|| v.as_unsigned_integer().map(|u| u as f64))
     };
-    for d in displays.iter().filter_map(|v| v.as_dictionary()) {
-        if d.get("active").and_then(|a| a.as_boolean()) != Some(true) {
-            continue;
-        }
-        let Some(corner) = d
+    let parse_display = |d: &plist::Dictionary| -> Option<(f64, f64)> {
+        let corner = d
             .get("bounds")
             .and_then(|b| b.as_array())
             .and_then(|a| a.get(1))
             .and_then(|c| c.as_array())
-        else {
-            continue;
-        };
-        let (Some(pw), Some(ph)) = (corner.first().and_then(num), corner.get(1).and_then(num))
-        else {
-            continue;
-        };
+            .or_else(|| d.get("nativeSize").and_then(|a| a.as_array()))?;
+        let pw = corner.first().and_then(num)?;
+        let ph = corner.get(1).and_then(num)?;
         if pw <= 0.0 || ph <= 0.0 {
-            continue;
+            return None;
         }
         let scale = d.get("pointScale").and_then(num).unwrap_or(3.0).max(1.0);
         let (w, h) = (pw / scale, ph / scale);
@@ -186,11 +193,27 @@ pub async fn get_screen_size(
             .get("currentOrientation")
             .and_then(|r| r.as_string())
             .unwrap_or("rot0");
-        return Ok(if rot == "rot90" || rot == "rot270" {
+        Some(if rot == "rot90" || rot == "rot270" {
             (h, w)
         } else {
             (w, h)
-        });
+        })
+    };
+    let dicts: Vec<&plist::Dictionary> = displays.iter().filter_map(|v| v.as_dictionary()).collect();
+    for d in &dicts {
+        let is_primary = d.get("primary").and_then(|v| v.as_boolean()) == Some(true)
+            || d.get("active").and_then(|v| v.as_boolean()) == Some(true)
+            || d.get("external").and_then(|v| v.as_boolean()) == Some(false);
+        if is_primary {
+            if let Some(sz) = parse_display(d) {
+                return Ok(sz);
+            }
+        }
+    }
+    for d in &dicts {
+        if let Some(sz) = parse_display(d) {
+            return Ok(sz);
+        }
     }
     Err("no active display found in getdisplayinfo".into())
 }
@@ -850,5 +873,17 @@ mod tests {
         assert_eq!(parse_button("home").unwrap(), (0x0C, 0x40, 80));
         assert_eq!(parse_button("vol_up").unwrap().1, 0xE9);
         assert!(parse_button("invalid").is_err());
+    }
+
+    #[test]
+    fn parses_png_ihdr_dimensions() {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        hdr.extend_from_slice(&13u32.to_be_bytes());
+        hdr.extend_from_slice(b"IHDR");
+        hdr.extend_from_slice(&1206u32.to_be_bytes());
+        hdr.extend_from_slice(&2622u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&hdr), Some((1206, 2622)));
+        assert_eq!(parse_png_dimensions(b"not a png"), None);
     }
 }
